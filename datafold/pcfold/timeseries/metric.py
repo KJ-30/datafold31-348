@@ -10,6 +10,12 @@ from sklearn import metrics
 from sklearn.model_selection import KFold
 from sklearn.preprocessing import MinMaxScaler, Normalizer, StandardScaler
 
+try:
+    from sklearn.metrics import root_mean_squared_error as _root_mean_squared_error
+    _HAS_ROOT_MSE = True
+except ImportError:
+    _HAS_ROOT_MSE = False
+
 from datafold.pcfold import TSCDataFrame
 from datafold.utils.general import is_df_same_index, is_integer, series_if_applicable
 
@@ -213,7 +219,10 @@ class TSCMetric:
 
         error_metric_handle: Callable
         if error_metric == "rmse":  # root mean squared error
-            error_metric_handle = partial(metrics.mean_squared_error, squared=False)
+            if _HAS_ROOT_MSE:
+                error_metric_handle = _root_mean_squared_error
+            else:
+                error_metric_handle = partial(metrics.mean_squared_error, squared=False)
         elif error_metric == "rrmse":  # relative root mean squared error
             error_metric_handle = self._rrmse_metric  # type: ignore
         elif error_metric == "mape":  # mean absolute percentage error

@@ -11,6 +11,13 @@ from sklearn.base import BaseEstimator, TransformerMixin
 from sklearn.exceptions import NotFittedError
 from sklearn.utils.validation import check_array, check_is_fitted
 
+try:
+    from sklearn.utils.validation import _check_n_features as _sklearn_check_n_features
+    from sklearn.utils.validation import _check_feature_names as _sklearn_check_feature_names
+except ImportError:
+    _sklearn_check_n_features = None
+    _sklearn_check_feature_names = None
+
 from datafold.pcfold import InitialCondition, TSCDataFrame, TSCMetric, TSCScoring
 from datafold.pcfold.timeseries.collection import TSCException
 from datafold.utils.general import if1dim_rowvec, is_df_same_index
@@ -40,6 +47,34 @@ class TSCBase:
     def _has_feature_names(self, _obj):
         # True, for pandas.DataFrame or TSCDataFrame
         return isinstance(_obj, pd.DataFrame)
+
+    def _check_n_features(self, X, reset=True):
+        if _sklearn_check_n_features is not None:
+            _sklearn_check_n_features(self, X, reset=reset)
+        else:
+            if not reset:
+                if hasattr(self, 'n_features_in_') and X.shape[1] != self.n_features_in_:
+                    raise ValueError(
+                        f"X has {X.shape[1]} features, but {self.__class__.__name__} "
+                        f"is expecting {self.n_features_in_} features as input."
+                    )
+            else:
+                self.n_features_in_ = X.shape[1]
+
+    def _check_feature_names(self, X, reset=True):
+        if _sklearn_check_feature_names is not None:
+            _sklearn_check_feature_names(self, X, reset=reset)
+        else:
+            if not reset:
+                if hasattr(self, 'feature_names_in_') and hasattr(X, 'columns'):
+                    if not np.array_equal(X.columns, self.feature_names_in_):
+                        raise ValueError(
+                            f"X has feature names {list(X.columns)}, but {self.__class__.__name__} "
+                            f"is expecting {list(self.feature_names_in_)} as input."
+                        )
+            else:
+                if hasattr(X, 'columns'):
+                    self.feature_names_in_ = X.columns
 
     def _read_fit_params(self, attrs: Optional[list[tuple[str, Any]]], fit_params):
         return_values = []
