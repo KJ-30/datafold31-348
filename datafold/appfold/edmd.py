@@ -72,8 +72,52 @@ from sklearn.exceptions import FitFailedWarning, NotFittedError
 from sklearn.model_selection import GridSearchCV, check_cv
 from sklearn.model_selection._validation import _num_samples, _score, is_classifier
 from sklearn.pipeline import Pipeline
-from sklearn.utils import _print_elapsed_time, check_scalar
-from sklearn.utils.validation import _check_fit_params, check_is_fitted, indexable
+from sklearn.utils.validation import check_is_fitted, indexable
+
+try:
+    from sklearn.utils import _print_elapsed_time
+except ImportError:
+    from contextlib import contextmanager
+    @contextmanager
+    def _print_elapsed_time(source, message=None):
+        yield
+
+try:
+    from sklearn.utils import check_scalar
+except ImportError:
+    from numbers import Real
+    def check_scalar(x, name, target_type, min_val=None, max_val=None, include_boundaries="both"):
+        if not isinstance(x, target_type):
+            raise TypeError(f"{name} must be an instance of {target_type}, not {type(x)}.")
+        if min_val is not None:
+            if include_boundaries in ("both", "left") and x < min_val:
+                raise ValueError(f"{name} must be >= {min_val}, got {x}.")
+            if include_boundaries not in ("both", "left") and x <= min_val:
+                raise ValueError(f"{name} must be > {min_val}, got {x}.")
+        if max_val is not None:
+            if include_boundaries in ("both", "right") and x > max_val:
+                raise ValueError(f"{name} must be <= {max_val}, got {x}.")
+            if include_boundaries not in ("both", "right") and x >= max_val:
+                raise ValueError(f"{name} must be < {max_val}, got {x}.")
+        return x
+
+try:
+    from sklearn.utils.validation import _check_fit_params
+except ImportError:
+    def _check_fit_params(X, fit_params, indices=None):
+        from collections import defaultdict
+        from sklearn.utils.validation import check_array
+        if fit_params is None:
+            return {}
+        validated_params = {}
+        for param_name, param_value in fit_params.items():
+            if isinstance(param_value, (list, tuple, np.ndarray)):
+                if indices is not None:
+                    param_value = np.asarray(param_value)[indices]
+                validated_params[param_name] = param_value
+            else:
+                validated_params[param_name] = param_value
+        return validated_params
 
 from datafold._decorators import warn_experimental_class
 from datafold.dynfold import DMDBase, DMDStandard

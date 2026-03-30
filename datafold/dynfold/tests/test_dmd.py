@@ -942,6 +942,119 @@ class DMDTest(unittest.TestCase):
         assert len(resdmd_med.eigenvalues_) < dim
         assert resdmd_med.dmd_modes.shape[0] == dim
 
+    def test_tikhonov_regularization_stability(self):
+        np.random.seed(42)
+        dim = 10
+        n_samples = 50
+
+        ill_conditioned_data = np.random.randn(n_samples, dim)
+        ill_conditioned_data[:, 0] = ill_conditioned_data[:, 1] * 1e-10 + ill_conditioned_data[:, 0]
+        ill_conditioned_data[:, 2] = ill_conditioned_data[:, 3] * 1e-10 + ill_conditioned_data[:, 2]
+
+        tsc_data = TSCDataFrame.from_array(ill_conditioned_data)
+
+        dmd_no_reg = DMDStandard()
+        dmd_no_reg.fit(tsc_data)
+
+        dmd_with_reg = DMDStandard(tikhonov_alpha=1e-4)
+        dmd_with_reg.fit(tsc_data)
+
+        self.assertIsNotNone(dmd_with_reg.eigenvalues_)
+        self.assertIsNotNone(dmd_with_reg.eigenvectors_right_)
+        self.assertEqual(len(dmd_with_reg.eigenvalues_), dim)
+
+        reconstruct_no_reg = dmd_no_reg.reconstruct(tsc_data)
+        reconstruct_with_reg = dmd_with_reg.reconstruct(tsc_data)
+
+        self.assertIsInstance(reconstruct_with_reg, TSCDataFrame)
+        self.assertEqual(reconstruct_with_reg.shape, tsc_data.shape)
+
+    def test_tikhonov_with_noisy_data(self):
+        np.random.seed(123)
+        n_samples = 100
+        dim = 5
+
+        t = np.linspace(0, 4 * np.pi, n_samples)
+        clean_data = np.column_stack([
+            np.sin(t),
+            np.cos(t),
+            np.sin(2 * t),
+            np.cos(2 * t),
+            np.sin(3 * t)
+        ])
+
+        noise_level = 0.1
+        noisy_data = clean_data + noise_level * np.random.randn(n_samples, dim)
+        tsc_noisy = TSCDataFrame.from_array(noisy_data)
+
+        dmd_no_reg = DMDStandard()
+        dmd_no_reg.fit(tsc_noisy)
+
+        dmd_with_reg = DMDStandard(tikhonov_alpha=1e-3)
+        dmd_with_reg.fit(tsc_noisy)
+
+        score_no_reg = dmd_no_reg.score(tsc_noisy)
+        score_with_reg = dmd_with_reg.score(tsc_noisy)
+
+        self.assertFalse(np.isnan(score_no_reg))
+        self.assertFalse(np.isnan(score_with_reg))
+
+    def test_tikhonov_reduced_rank(self):
+        np.random.seed(456)
+        dim = 20
+        n_samples = 100
+        rank = 5
+
+        data = np.random.randn(n_samples, dim)
+        tsc_data = TSCDataFrame.from_array(data)
+
+        dmd_no_reg = DMDStandard(rank=rank)
+        dmd_no_reg.fit(tsc_data)
+
+        dmd_with_reg = DMDStandard(rank=rank, tikhonov_alpha=1e-4)
+        dmd_with_reg.fit(tsc_data)
+
+        self.assertEqual(len(dmd_with_reg.eigenvalues_), rank)
+        self.assertEqual(dmd_with_reg.eigenvectors_right_.shape, (dim, rank))
+
+        reconstruct = dmd_with_reg.reconstruct(tsc_data)
+        self.assertIsInstance(reconstruct, TSCDataFrame)
+
+    def test_tikhonov_zero_alpha(self):
+        test_data = self._create_harmonic_tsc(n_samples=100, dim=5)
+
+        dmd_no_alpha = DMDStandard()
+        dmd_no_alpha.fit(test_data)
+
+        dmd_zero_alpha = DMDStandard(tikhonov_alpha=0)
+        dmd_zero_alpha.fit(test_data)
+
+        nptest.assert_allclose(
+            dmd_no_alpha.eigenvalues_,
+            dmd_zero_alpha.eigenvalues_,
+            rtol=1e-10,
+            atol=1e-10
+        )
+
+    def test_tikhonov_spectral_mode(self):
+        test_data = self._create_harmonic_tsc(n_samples=100, dim=5)
+
+        dmd_spectral = DMDStandard(sys_mode="spectral", tikhonov_alpha=1e-4)
+        dmd_spectral.fit(test_data)
+
+        dmd_matrix = DMDStandard(sys_mode="matrix", tikhonov_alpha=1e-4)
+        dmd_matrix.fit(test_data)
+
+        time_values = np.linspace(0, 5, 20)
+        pred_spectral = dmd_spectral.predict(
+            test_data.initial_states(), time_values=time_values
+        )
+        pred_matrix = dmd_matrix.predict(
+            test_data.initial_states(), time_values=time_values
+        )
+
+        pdtest.assert_frame_equal(pred_spectral, pred_matrix, rtol=1e-2, atol=1e-2)
+
     @pytest.mark.skip(reason="Computing the pseudospectrum needs more work.")
     def test_pseudospectrum(self, plot=True):
         dim = 10

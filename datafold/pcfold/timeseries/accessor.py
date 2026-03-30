@@ -4,7 +4,15 @@ import warnings
 from collections.abc import Generator
 from typing import Optional, Union
 
-import findiff.diff
+try:
+    import findiff.diff
+    from findiff import coefficients, Diff
+except ImportError:
+    import findiff
+    findiff.diff = findiff
+    coefficients = findiff.coefficients
+    Diff = findiff.Diff
+
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.testing as nptest
@@ -740,7 +748,7 @@ class TSCAccessor:
             i.e. the number of samples decrease accordingly.
         """
 
-        class _InternalDiff(findiff.diff.Diff):
+        class _InternalDiff(Diff):
             """Overwrites the behaviour of the findiff superclass."""
 
             def diff(
@@ -750,7 +758,7 @@ class TSCAccessor:
                 accuracy: int,
             ):
                 n_samples = data.shape[self.axis]
-                coeff_dict = findiff.coefficients(self.order, accuracy)
+                coeff_dict = coefficients(self.order, accuracy)
 
                 weights = coeff_dict[scheme]["coefficients"]
                 offsets = coeff_dict[scheme]["offsets"]

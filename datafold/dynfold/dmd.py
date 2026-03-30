@@ -669,6 +669,12 @@ class DMDStandard(DMDBase):
         Flag to indicate whether the method ``pesudospectrum`` is required. If True, then
         additional (internal) matrices are stored that are required for the computations.
 
+    tikhonov_alpha
+        Tikhonov regularization parameter for numerical stability. If set to a positive
+        value, applies Tikhonov regularization to handle ill-conditioned matrices. This
+        improves stability when dealing with noisy data or near-singular matrices. Set to
+        ``None`` (default) to disable regularization. Typical values range from 1e-6 to 1e-2.
+
     Attributes
     ----------
     eigenvalues_ : numpy.ndarray
@@ -716,6 +722,7 @@ class DMDStandard(DMDBase):
         rcond: Optional[float] = None,
         residual_filter: Optional[float] = None,
         compute_pseudospectrum: bool = False,
+        tikhonov_alpha: Optional[float] = None,
     ):
         self.rank = rank
         self.reconstruct_mode = reconstruct_mode
@@ -724,6 +731,7 @@ class DMDStandard(DMDBase):
         self.rcond = rcond
         self.residual_filter = residual_filter
         self.compute_pseudospectrum = compute_pseudospectrum
+        self.tikhonov_alpha = tikhonov_alpha
 
         if residual_filter is not None and sys_mode != "spectral":
             raise ValueError(
@@ -754,6 +762,14 @@ class DMDStandard(DMDBase):
                     f"Currently diagonalization ({self.diagonalize=}) is not "
                     f"supported for reduced ranks ({self.rank=}."
                 )
+
+    def _stable_svd_inverse(self, S, alpha=None):
+        if alpha is not None and alpha > 0:
+            S_squared = S ** 2
+            return S / (S_squared + alpha)
+        else:
+            S_safe = np.where(S > np.finfo(S.dtype).eps * np.max(S), S, np.inf)
+            return np.reciprocal(S_safe)
 
     def _compute_full_system_matrix(self, X: TSCDataFrame, sample_weights=None):
         # It is more suitable to get the shift_start and shift_end in row orientation as
@@ -809,32 +825,24 @@ class DMDStandard(DMDBase):
         else:
             R = None
 
-        from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
+        from sklearn.linear_model import LinearRegression
 
-        alpha = 0
-        l1_ratio = 0
-        # TODO: integrate later also CV of each version (depending if user requests it)
-        # TODO: need to also adapt the text above (note that here no transpose is necessary)
-        if alpha == 0 and l1_ratio == 0:
-            # If the matrix is square and of full rank, then 'koopman_matrix' is the exact
-            # (numerical) solution of the linear system of equations.
+        if self.tikhonov_alpha is not None and self.tikhonov_alpha > 0:
+            n_features = G.shape[0]
+            reg_matrix = self.tikhonov_alpha * np.eye(n_features)
+            G_reg = G + reg_matrix
+            koopman_matrix = np.linalg.solve(G_reg, G_dash).T
+        else:
             linregress_model = LinearRegression(fit_intercept=False)
-        elif alpha > 0 and l1_ratio == 0:
-            linregress_model = Ridge(alpha=alpha, fit_intercept=False)
-        elif alpha == 0 and l1_ratio > 0:
-            linregress_model = Lasso(fit_intercept=False)
-        else:  # alpha > 0 and l1_ratio > 0:
-            linregress_model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio)
+            linregress_model = linregress_model.fit(G, G_dash)
+            koopman_matrix = linregress_model.coef_
 
-        linregress_model = linregress_model.fit(G, G_dash)
-        koopman_matrix = linregress_model.coef_
-
-        if linregress_model.rank_ != G.shape[1]:
-            warnings.warn(
-                f"Shift matrix ({G.shape=}) has not full rank ({linregress_model.rank_=}), "
-                f"falling back to least squares solution.",
-                stacklevel=2,
-            )
+            if hasattr(linregress_model, 'rank_') and linregress_model.rank_ != G.shape[1]:
+                warnings.warn(
+                    f"Shift matrix ({G.shape=}) has not full rank ({linregress_model.rank_=}), "
+                    f"falling back to least squares solution.",
+                    stacklevel=2,
+                )
 
         if self.residual_filter is None:
             # free memory and to make sure that they are not used again
@@ -857,20 +865,20 @@ class DMDStandard(DMDBase):
 
         U = U[:, : self.rank]
         S = S[: self.rank]
-        S_inverse = np.reciprocal(S, out=S)
-
         V = Vh.conj().T
         V = V[:, : self.rank]
 
+        S_tikhonov = self._stable_svd_inverse(S, self.tikhonov_alpha)
+
         koopman_matrix_low_rank = (
-            U.T @ shift_end @ mat_dot_diagmat(V, S_inverse)
+            U.T @ shift_end @ mat_dot_diagmat(V, S_tikhonov)
         )  # (1.20)
 
         G = shift_start @ shift_start.T
         G_dash = shift_end @ shift_start.T
         R = shift_end @ shift_end.T
 
-        reconstruct = dict(V=V, S_inverse=S_inverse, U=U, shift_end=shift_end)
+        reconstruct = dict(V=V, S_inverse=S_tikhonov, U=U, shift_end=shift_end)
 
         return koopman_matrix_low_rank, G, G_dash, R, reconstruct
 
@@ -988,9 +996,25 @@ class DMDStandard(DMDBase):
         return np.linalg.solve(lhs_matrix, system_matrix)
 
     def _compute_spectral_components(self, system_matrix, reconstruct):
-        eigenvalues_, eigenvectors_right_ = sort_eigenpairs(
-            *np.linalg.eig(system_matrix)
-        )
+        cond_number = np.linalg.cond(system_matrix)
+        if cond_number > 1e10:
+            warnings.warn(
+                f"System matrix is ill-conditioned (condition number={cond_number:.2e}). "
+                f"Consider using tikhonov_alpha parameter for regularization.",
+                stacklevel=2,
+            )
+
+        if self.tikhonov_alpha is not None and self.tikhonov_alpha > 0:
+            n = system_matrix.shape[0]
+            reg_matrix = self.tikhonov_alpha * np.eye(n)
+            system_matrix_reg = system_matrix + reg_matrix
+            eigenvalues_, eigenvectors_right_ = sort_eigenpairs(
+                *np.linalg.eig(system_matrix_reg)
+            )
+        else:
+            eigenvalues_, eigenvectors_right_ = sort_eigenpairs(
+                *np.linalg.eig(system_matrix)
+            )
 
         if self.rank is not None:
             shift_end = reconstruct["shift_end"]
