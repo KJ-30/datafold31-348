@@ -4,7 +4,13 @@ import warnings
 from collections.abc import Generator
 from typing import Optional, Union
 
-import findiff.diff
+try:
+    import findiff.diff
+    findiff_diff = findiff.diff
+except ImportError:
+    # findiff >= 0.13.0 changed import structure
+    import findiff
+    findiff_diff = findiff
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.testing as nptest
@@ -740,7 +746,7 @@ class TSCAccessor:
             i.e. the number of samples decrease accordingly.
         """
 
-        class _InternalDiff(findiff.diff.Diff):
+        class _InternalDiff(findiff_diff.Diff):
             """Overwrites the behaviour of the findiff superclass."""
 
             def diff(

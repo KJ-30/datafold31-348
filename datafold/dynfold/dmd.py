@@ -624,7 +624,7 @@ class DMDStandard(DMDBase):
          but computationally more expensive.
 
     rank
-        If set, the economic DMD is performed. The rank should be less than the number of
+        If set, the economic DMD is computed. The rank should be less than the number of
         features in the data.
 
     reconstruct_mode
@@ -661,7 +661,17 @@ class DMDStandard(DMDBase):
         Cut-off ratio for small singular values
         Passed to `rcond` of py:method:`numpy.linalg.lstsq`.
 
-    res_threshold
+    tikhonov_alpha
+        Tikhonov regularization parameter (L2 regularization) for solving the least squares
+        problem. This helps to stabilize the solution when dealing with ill-conditioned
+        matrices or noisy data. If set to 0, no regularization is applied.
+
+    tikhonov_rank
+        If True, apply Tikhonov regularization also when performing the reduced-rank SVD
+        decomposition. This can improve numerical stability when the singular values
+        decay slowly.
+
+    residual_filter
         Residual threshold to filter spurious spectral components. This follows Algorithm 2
         in :cite:t:`colbrook-2021`. If set, this requires ``sys_mode="spectral``.
 
@@ -691,6 +701,10 @@ class DMDStandard(DMDBase):
         taking the logarithm of the system matrix (or is eigenvalues). Only available if
         ``store_system_matrix=True`` during fit and ``approx_generator=True``.
 
+    condition_number_ : float
+        Condition number of the Gram matrix G, available after fitting. Can be used to
+        assess the numerical stability of the solution.
+
     References
     ----------
     * :cite:t:`schmid-2010` - DMD method in the original sense
@@ -701,6 +715,7 @@ class DMDStandard(DMDBase):
       Koopman operator
     * :cite:t:`colbrook-2021` - residual DMD (ResDMD) and spectral properties of the
       Koopman operator
+    * :cite:t:`hoerl-1970` - Tikhonov/Ridge regression for ill-posed problems
     """
 
     _valid_reconstruct_modes = ["exact", "project"]
@@ -714,6 +729,8 @@ class DMDStandard(DMDBase):
         diagonalize: bool = False,
         approx_generator: bool = False,
         rcond: Optional[float] = None,
+        tikhonov_alpha: float = 0.0,
+        tikhonov_rank: bool = False,
         residual_filter: Optional[float] = None,
         compute_pseudospectrum: bool = False,
     ):
@@ -722,6 +739,8 @@ class DMDStandard(DMDBase):
         self.diagonalize = diagonalize
         self.approx_generator = approx_generator
         self.rcond = rcond
+        self.tikhonov_alpha = tikhonov_alpha
+        self.tikhonov_rank = tikhonov_rank
         self.residual_filter = residual_filter
         self.compute_pseudospectrum = compute_pseudospectrum
 
@@ -740,6 +759,13 @@ class DMDStandard(DMDBase):
         )
 
     def _validate_parameters(self):
+        check_scalar(
+            self.tikhonov_alpha,
+            "tikhonov_alpha",
+            target_type=(float, int),
+            min_val=0,
+        )
+
         if self.rank is not None:
             check_scalar(
                 self.rank,
@@ -798,6 +824,19 @@ class DMDStandard(DMDBase):
                 sample_weights, shift_end_transposed
             )
 
+        # Compute condition number for numerical stability assessment
+        # Only compute for reasonably-sized matrices to avoid performance issues
+        if G.shape[0] < 5000:
+            self.condition_number_ = np.linalg.cond(G)
+            if self.condition_number_ > 1e10 and self.tikhonov_alpha == 0:
+                warnings.warn(
+                    f"Gram matrix G is ill-conditioned (cond = {self.condition_number_:.2e}). "
+                    f"Consider setting tikhonov_alpha > 0 to improve numerical stability.",
+                    stacklevel=2,
+                )
+        else:
+            self.condition_number_ = np.nan  # Skip for large matrices
+
         if self.residual_filter is not None:
             if sample_weights is None:
                 _shiftYTY = shift_end_transposed.T @ shift_end_transposed
@@ -809,27 +848,21 @@ class DMDStandard(DMDBase):
         else:
             R = None
 
-        from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
+        from sklearn.linear_model import LinearRegression, Ridge
 
-        alpha = 0
-        l1_ratio = 0
-        # TODO: integrate later also CV of each version (depending if user requests it)
-        # TODO: need to also adapt the text above (note that here no transpose is necessary)
-        if alpha == 0 and l1_ratio == 0:
+        # Use tikhonov_alpha as the Ridge regularization parameter
+        if self.tikhonov_alpha == 0:
             # If the matrix is square and of full rank, then 'koopman_matrix' is the exact
             # (numerical) solution of the linear system of equations.
             linregress_model = LinearRegression(fit_intercept=False)
-        elif alpha > 0 and l1_ratio == 0:
-            linregress_model = Ridge(alpha=alpha, fit_intercept=False)
-        elif alpha == 0 and l1_ratio > 0:
-            linregress_model = Lasso(fit_intercept=False)
-        else:  # alpha > 0 and l1_ratio > 0:
-            linregress_model = ElasticNet(alpha=alpha, l1_ratio=l1_ratio)
+        else:
+            # Apply Tikhonov (Ridge) regularization
+            linregress_model = Ridge(alpha=self.tikhonov_alpha, fit_intercept=False)
 
         linregress_model = linregress_model.fit(G, G_dash)
         koopman_matrix = linregress_model.coef_
 
-        if linregress_model.rank_ != G.shape[1]:
+        if hasattr(linregress_model, 'rank_') and linregress_model.rank_ != G.shape[1]:
             warnings.warn(
                 f"Shift matrix ({G.shape=}) has not full rank ({linregress_model.rank_=}), "
                 f"falling back to least squares solution.",
@@ -857,10 +890,32 @@ class DMDStandard(DMDBase):
 
         U = U[:, : self.rank]
         S = S[: self.rank]
-        S_inverse = np.reciprocal(S, out=S)
-
         V = Vh.conj().T
         V = V[:, : self.rank]
+
+        # Compute condition number of the SVD
+        if S[0] > 0 and S[-1] > 0:
+            self.condition_number_ = S[0] / S[-1]
+            if self.condition_number_ > 1e10 and self.tikhonov_alpha == 0:
+                warnings.warn(
+                    f"Data matrix is ill-conditioned (cond = {self.condition_number_:.2e}). "
+                    f"Consider setting tikhonov_alpha > 0 to improve numerical stability.",
+                    stacklevel=2,
+                )
+        else:
+            self.condition_number_ = np.inf
+
+        # Apply Tikhonov regularization to SVD inverse if requested
+        if self.tikhonov_rank and self.tikhonov_alpha > 0:
+            # Regularized inverse: S_i / (S_i^2 + alpha^2)
+            # This provides similar effect to Tikhonov regularization in the SVD domain
+            S_squared = np.square(S)
+            regularization_term = self.tikhonov_alpha ** 2
+            S_inverse = S / (S_squared + regularization_term)
+        else:
+            # Standard inverse with small epsilon to avoid division by zero
+            eps = np.finfo(S.dtype).eps
+            S_inverse = 1.0 / np.maximum(S, eps * S[0])
 
         koopman_matrix_low_rank = (
             U.T @ shift_end @ mat_dot_diagmat(V, S_inverse)
@@ -1372,6 +1427,11 @@ class gDMDFull(DMDBase):
     rcond
         Parameter passed to :class:`numpy.linalg.lstsq`.
 
+    tikhonov_alpha
+        Tikhonov regularization parameter (L2 regularization) for solving the least squares
+        problem. This helps to stabilize the solution when dealing with ill-conditioned
+        matrices or noisy data. If set to 0, no regularization is applied.
+
     kwargs_fd
         Keyword arguments, divergent to the default settings, passed to
         :py:meth:`.TSCAccessor.time_derivative`. Note that ``diff_order`` must be 1 and
@@ -1405,11 +1465,13 @@ class gDMDFull(DMDBase):
         sys_mode: Literal["matrix", "spectral"] = "spectral",
         is_diagonalize: bool = False,
         rcond: Optional[float] = None,
+        tikhonov_alpha: float = 0.0,
         kwargs_fd: Optional[dict] = None,
     ):
         self._setup_default_tsc_metric_and_score()
         self.is_diagonalize = is_diagonalize
         self.rcond = rcond
+        self.tikhonov_alpha = tikhonov_alpha
         self.kwargs_fd = kwargs_fd
 
         super().__init__(
@@ -1429,7 +1491,14 @@ class gDMDFull(DMDBase):
         data_sq = X_numpy.T @ X_numpy
         data_deriv = X_numpy.T @ X_grad_numpy
 
-        generator = np.linalg.lstsq(data_sq, data_deriv, rcond=self.rcond)[0]
+        # Apply Tikhonov regularization if requested
+        if self.tikhonov_alpha > 0:
+            # Add regularization term to the diagonal
+            n_features = data_sq.shape[0]
+            data_sq_reg = data_sq + self.tikhonov_alpha * np.eye(n_features)
+            generator = np.linalg.lstsq(data_sq_reg, data_deriv, rcond=self.rcond)[0]
+        else:
+            generator = np.linalg.lstsq(data_sq, data_deriv, rcond=self.rcond)[0]
 
         # transpose to get L (in standard lstsq problem setting we solve for L^T)
         return generator.conj().T
@@ -1581,6 +1650,11 @@ class DMDControl(DMDBase):
         Cut-off ratio for small singular values.
         Passed to `rcond` of py:method:`numpy.linalg.lstsq`.
 
+    tikhonov_alpha
+        Tikhonov regularization parameter (L2 regularization) for solving the least squares
+        problem. This helps to stabilize the solution when dealing with ill-conditioned
+        matrices or noisy data. If set to 0, no regularization is applied.
+
     Attributes
     -------
     sys_matrix : np.ndarray
@@ -1604,9 +1678,11 @@ class DMDControl(DMDBase):
         *,  # keyword-only
         sys_mode: Literal["matrix", "spectral"] = "matrix",
         rcond: Optional[float] = None,
+        tikhonov_alpha: float = 0.0,
         **kwargs,
     ):
         self.rcond = rcond
+        self.tikhonov_alpha = tikhonov_alpha
         super().__init__(
             sys_type="flowmap",
             sys_mode=sys_mode,
@@ -1638,8 +1714,19 @@ class DMDControl(DMDBase):
         V = Xp.T @ XU.T
         np.multiply(1 / X.shape[0], V, out=V)  # improve condition?
 
-        # V = Mu @ G => V.T = G.T @ Mu.T
-        MuT, residual, rank, _ = np.linalg.lstsq(G.T, V.T, rcond=self.rcond)
+        # Apply Tikhonov regularization if requested
+        if self.tikhonov_alpha > 0:
+            # Regularized least squares: (G.T G + alpha^2 I) x = G.T V.T
+            GTG = G.T @ G
+            n_features = GTG.shape[0]
+            regularization_term = self.tikhonov_alpha ** 2 * np.eye(n_features)
+            A_reg = GTG + regularization_term
+            B_reg = G.T @ V.T
+            MuT, residual, rank, _ = np.linalg.lstsq(A_reg, B_reg, rcond=self.rcond)
+        else:
+            # V = Mu @ G => V.T = G.T @ Mu.T
+            MuT, residual, rank, _ = np.linalg.lstsq(G.T, V.T, rcond=self.rcond)
+
         if rank != G.shape[1]:
             warnings.warn(
                 f"Shift matrix (shape={G.shape}) has not full rank (={rank}), falling "
