@@ -661,9 +661,17 @@ class DMDStandard(DMDBase):
         Cut-off ratio for small singular values
         Passed to `rcond` of py:method:`numpy.linalg.lstsq`.
 
+    tikhonov_regularization
+        Tikhonov regularization parameter (also known as Ridge regularization) for handling
+        ill-conditioned matrices during the computation of the Koopman matrix. When set to
+        a positive value, it adds a regularization term to the least squares problem to
+        improve numerical stability, especially for noisy data or ill-conditioned systems.
+        A value of 0 (default) disables regularization. Typical values range from 1e-12
+        to 1e-6 depending on the noise level and condition number of the data matrix.
+
     res_threshold
         Residual threshold to filter spurious spectral components. This follows Algorithm 2
-        in :cite:t:`colbrook-2021`. If set, this requires ``sys_mode="spectral``.
+        in :cite:t:`colbrook-2021`. If set, this requires ``sys_mode="spectral"``.
 
     compute_pseudospectrum
         Flag to indicate whether the method ``pesudospectrum`` is required. If True, then
@@ -714,6 +722,7 @@ class DMDStandard(DMDBase):
         diagonalize: bool = False,
         approx_generator: bool = False,
         rcond: Optional[float] = None,
+        tikhonov_regularization: float = 0.0,
         residual_filter: Optional[float] = None,
         compute_pseudospectrum: bool = False,
     ):
@@ -722,6 +731,7 @@ class DMDStandard(DMDBase):
         self.diagonalize = diagonalize
         self.approx_generator = approx_generator
         self.rcond = rcond
+        self.tikhonov_regularization = tikhonov_regularization
         self.residual_filter = residual_filter
         self.compute_pseudospectrum = compute_pseudospectrum
 
@@ -754,6 +764,14 @@ class DMDStandard(DMDBase):
                     f"Currently diagonalization ({self.diagonalize=}) is not "
                     f"supported for reduced ranks ({self.rank=}."
                 )
+
+        # Validate Tikhonov regularization parameter
+        check_scalar(
+            self.tikhonov_regularization,
+            "tikhonov_regularization",
+            target_type=(int, float),
+            min_val=0.0,
+        )
 
     def _compute_full_system_matrix(self, X: TSCDataFrame, sample_weights=None):
         # It is more suitable to get the shift_start and shift_end in row orientation as
@@ -808,6 +826,14 @@ class DMDStandard(DMDBase):
                 )
         else:
             R = None
+
+        # Apply Tikhonov regularization if specified
+        # This improves numerical stability for ill-conditioned matrices
+        if self.tikhonov_regularization > 0:
+            # Add regularization term to the diagonal of G (Tikhonov/Ridge regularization)
+            # This corresponds to solving: min ||G^T K - G_dash^T||^2 + alpha * ||K||^2
+            # which is equivalent to adding alpha * I to G
+            G = G + self.tikhonov_regularization * np.eye(G.shape[0])
 
         from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, Ridge
 

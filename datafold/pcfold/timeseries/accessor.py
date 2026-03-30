@@ -4,7 +4,14 @@ import warnings
 from collections.abc import Generator
 from typing import Optional, Union
 
-import findiff.diff
+import findiff
+# Handle different findiff versions
+try:
+    import findiff.diff
+except ImportError:
+    # Newer versions of findiff have different module structure
+    import findiff.operators as findiff_diff
+    findiff.diff = findiff_diff
 import matplotlib.pyplot as plt
 import numpy as np
 import numpy.testing as nptest
