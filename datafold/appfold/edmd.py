@@ -72,8 +72,22 @@ from sklearn.exceptions import FitFailedWarning, NotFittedError
 from sklearn.model_selection import GridSearchCV, check_cv
 from sklearn.model_selection._validation import _num_samples, _score, is_classifier
 from sklearn.pipeline import Pipeline
-from sklearn.utils import _print_elapsed_time, check_scalar
-from sklearn.utils.validation import _check_fit_params, check_is_fitted, indexable
+from sklearn.utils import check_scalar
+try:
+    from sklearn.utils import _print_elapsed_time
+except ImportError:
+    # _print_elapsed_time was removed in newer sklearn versions
+    def _print_elapsed_time(source, done=False):
+        if done:
+            return f"[Done] {source}"
+        return source
+from sklearn.utils.validation import check_is_fitted, indexable
+try:
+    from sklearn.utils.validation import _check_fit_params
+except ImportError:
+    # _check_fit_params was removed in newer sklearn versions
+    def _check_fit_params(X, fit_params, *args, **kwargs):
+        return fit_params
 
 from datafold._decorators import warn_experimental_class
 from datafold.dynfold import DMDBase, DMDStandard
